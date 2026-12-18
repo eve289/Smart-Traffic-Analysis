@@ -1,0 +1,502 @@
+"""智慧交通流量分析平台：上传分析与历史实验展示。"""
+
+from pathlib import Path
+import math
+import hashlib
+import subprocess
+import json
+import shutil
+import sys
+import tempfile
+from datetime import datetime
+from uuid import uuid4
+
+import cv2
+import pandas as pd
+import streamlit as st
+
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+from traffic_pipeline import CountingConfig, analyze_video, draw_counting_lines
+
+RUN_ROOT = ROOT / "outputs" / "web_runs"
+MANUAL_PREVIEW_ROOT = ROOT / "outputs" / "manual_preview"
+VIDEO_SUFFIXES = {".mp4", ".avi", ".mov", ".mkv"}
+VERSIONS = {
+    "V1.1 · 多帧加权投票": ROOT / "outputs" / "counting_v2",
+    "V1.0 · 单帧分类": ROOT / "outputs" / "counting",
+}
+TYPES = {"car": "汽车", "truck": "卡车", "bus": "公交车", "motorcycle": "摩托车"}
+DIRECTIONS = ["向下", "向上"]
+
+
+def read_events(path):
+    """读取并检查过线记录。"""
+    df = pd.read_csv(path, encoding="utf-8-sig")
+    required = {"frame", "track_id", "class_name", "direction"}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"缺少字段：{', '.join(sorted(missing))}")
+    df["frame"] = pd.to_numeric(df["frame"], errors="raise")
+    if df["frame"].isna().any() or (df["frame"] < 1).any():
+        raise ValueError("帧编号不正确")
+    if not df["class_name"].isin(TYPES).all():
+        raise ValueError("存在未定义的车型")
+    if not df["direction"].isin(DIRECTIONS).all():
+        raise ValueError("存在未定义的行驶方向")
+    return df
+
+
+def video_info(path):
+    """读取输出视频帧率、帧数和时长。"""
+    cap = cv2.VideoCapture(str(path))
+    try:
+        if not cap.isOpened():
+            raise ValueError("无法打开结果视频")
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if not math.isfinite(fps) or fps <= 0 or frames <= 0:
+            raise ValueError("无法读取有效的视频帧率或帧数")
+        return fps, frames, frames / fps
+    finally:
+        cap.release()
+
+
+def calculate_flow(df, fps, frames, interval):
+    """按实际视频时间分组，保留没有车辆通过的区间。"""
+    if (df["frame"] > frames).any():
+        raise ValueError("过线记录帧编号超过结果视频的总帧数")
+    duration = frames / fps
+    segment = (((df["frame"] - 1) / fps) // interval).astype(int)
+    count = math.ceil(duration / interval)
+    counts = segment.value_counts().reindex(range(count), fill_value=0)
+    starts = [i * interval for i in range(count)]
+    return pd.DataFrame({
+        "区间起点（秒）": starts,
+        "区间终点（秒）": [round(min(s + interval, duration), 2) for s in starts],
+        "过线车辆数": counts.to_numpy(),
+    })
+
+
+def summarize(df):
+    return df["class_name"].value_counts().reindex(list(TYPES), fill_value=0)
+
+
+def make_browser_video(source, target):
+    """将 OpenCV 输出视频转换成浏览器兼容的 H.264 MP4。"""
+    import imageio_ffmpeg
+
+    temp = target.with_name(target.stem + "_temp.mp4")
+    try:
+        subprocess.run(
+            [
+                imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error",
+                "-i", str(source), "-an", "-c:v", "libx264",
+                "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+                "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                "-movflags", "+faststart", str(temp),
+            ],
+            check=True, capture_output=True, text=True,
+        )
+        temp.replace(target)
+    finally:
+        if temp.exists():
+            temp.unlink()
+
+
+def manual_preview_target(uploaded, local_path, config):
+    """源视频内容和计数线位置相同才复用预览；模型参数不影响纯线预览。"""
+    config.validate()
+    digest = hashlib.sha256()
+    if uploaded is not None:
+        digest.update(uploaded.getbuffer())
+    else:
+        with local_path.open("rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(chunk)
+    geometry = {
+        "renderer": "manual-preview-v1",
+        "y": config.line_y_ratio,
+        "left": config.left_x_range,
+        "right": config.right_x_range,
+    }
+    digest.update(json.dumps(geometry, sort_keys=True).encode("utf-8"))
+    return MANUAL_PREVIEW_ROOT / ("lines_" + digest.hexdigest()[:24] + ".mp4")
+
+
+def manual_line_filter(config):
+    """保持原始视频分辨率，按归一化比例绘制与检测线相同的水平位置。"""
+    config.validate()
+    filters = []
+    for start, end in (config.left_x_range, config.right_x_range):
+        a = f"{start:.8f}"
+        b = f"{end:.8f}"
+        y = f"{config.line_y_ratio:.8f}"
+        filters.append(
+            f"drawbox=x=trunc(iw*{a}):y=trunc(ih*{y})-1:"
+            f"w=trunc(iw*{b})-trunc(iw*{a})+1:"
+            "h=3:color=yellow:t=fill"
+        )
+    # 兼容奇数尺寸的MP4；先画线再补齐，避免改变计数线坐标。
+    filters.append("pad=ceil(iw/2)*2:ceil(ih/2)*2")
+    return ",".join(filters)
+
+
+def make_manual_preview(source, target, config, ffmpeg_exe=None):
+    """纯视频转码，只画两条线，不运行YOLO或跟踪器。"""
+    if ffmpeg_exe is None:
+        import imageio_ffmpeg
+        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.with_name(target.stem + "_" + uuid4().hex + "_temp.mp4")
+    try:
+        subprocess.run(
+            [
+                str(ffmpeg_exe), "-nostdin", "-y", "-loglevel", "error",
+                "-i", str(source), "-map", "0:v:0", "-an", "-sn", "-dn",
+                "-vf", manual_line_filter(config), "-c:v", "libx264",
+                "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+                "-fps_mode", "passthrough", "-movflags", "+faststart", str(temp),
+            ],
+            check=True, capture_output=True, text=True,
+        )
+        temp.replace(target)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def show_manual_preview(uploaded, local_path, config):
+    """提供与当前检测线配置绑定的人工统计视频。"""
+    st.markdown("**人工统计视频**")
+    st.caption("只绘制黄色计数线，不运行 YOLO、不显示识别结果。请先独立完成人工统计。")
+    try:
+        target = manual_preview_target(uploaded, local_path, config)
+        cached = target.is_file() and target.stat().st_size > 0
+        if not cached and st.button("生成带计数线的视频", key="generate_manual_preview"):
+            with st.spinner("正在绘制计数线并转换为浏览器兼容视频，请稍候……"):
+                if uploaded is not None:
+                    # 临时文件必须先关闭再交给FFmpeg（Windows兼容）。
+                    with tempfile.TemporaryDirectory() as directory:
+                        source = Path(directory) / ("source" + Path(uploaded.name).suffix.lower())
+                        source.write_bytes(uploaded.getbuffer())
+                        make_manual_preview(source, target, config)
+                else:
+                    make_manual_preview(local_path, target, config)
+            cached = target.is_file() and target.stat().st_size > 0
+        if cached:
+            st.video(str(target))
+            st.caption("可暂停、拖动进度，或使用播放器菜单调整播放速度。调整检测线后需生成对应的新预览。")
+            st.download_button(
+                "下载带计数线的视频", target.read_bytes(),
+                file_name=Path((uploaded.name if uploaded is not None else local_path.name)).stem + "_lines.mp4",
+                mime="video/mp4", key="download_manual_preview",
+            )
+            st.caption(f"本地保存：{target.relative_to(ROOT)}")
+    except ImportError:
+        st.error("缺少 imageio-ffmpeg。请在 yolo_vehicle 环境中运行 python -m pip install imageio-ffmpeg")
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        st.error(f"生成带线视频失败：{exc}")
+        if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+            st.code(exc.stderr[-2500:])
+
+
+
+def show_result(folder, interval, historical=False):
+    events_path = folder / "crossing_events.csv"
+    video_path = folder / "counted_video.mp4"
+    summary_path = folder / "vehicle_statistics.csv"
+
+    if not events_path.is_file() or not video_path.is_file():
+        st.error(f"缺少实验输出：{folder}")
+        st.info("请先运行对应版本的车辆计数程序。")
+        st.stop()
+
+    try:
+        df = read_events(events_path)
+        fps, frames, duration = video_info(video_path)
+        flow = calculate_flow(df, fps, frames, interval)
+    except (ValueError, OSError, pd.errors.ParserError) as error:
+        st.error(str(error))
+        st.stop()
+
+    types = summarize(df)
+    direction = df["direction"].value_counts().reindex(DIRECTIONS, fill_value=0)
+
+    a, b, c, d = st.columns(4)
+    a.metric("过线车辆总数", len(df))
+    b.metric("向下行驶", int(direction["向下"]))
+    c.metric("向上行驶", int(direction["向上"]))
+    d.metric("视频时长", f"{duration:.2f} s")
+
+    duplicate_count = int(df["track_id"].duplicated().sum())
+    if duplicate_count:
+        st.warning(f"过线记录含 {duplicate_count} 个重复跟踪 ID，请检查。")
+
+    left, right = st.columns([1.5, 1])
+    with left:
+        st.subheader("检测结果视频")
+        preview_path = folder / "browser_preview.mp4"
+        fresh = preview_path.exists() and preview_path.stat().st_mtime >= video_path.stat().st_mtime
+        if fresh:
+            st.video(str(preview_path))
+        else:
+            if st.button("生成浏览器兼容的预览", type="primary"):
+                try:
+                    with st.spinner("正在转换视频（无需重新进行目标检测）..."):
+                        make_browser_video(video_path, preview_path)
+                    st.video(str(preview_path))
+                except ImportError:
+                    st.warning("缺少 imageio-ffmpeg，请先运行 python -m pip install imageio-ffmpeg")
+                except (OSError, subprocess.CalledProcessError) as error:
+                    st.warning(f"预览转换失败，可下载原始结果视频。{error}")
+            else:
+                # 先展示真实输出视频的第一帧，不伪造预览画面。
+                cap = cv2.VideoCapture(str(video_path))
+                try:
+                    ok, frame = cap.read()
+                    if ok:
+                        st.image(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), caption="结果视频第一帧")
+                finally:
+                    cap.release()
+        st.caption(f"{frames} 帧 · {fps:.2f} FPS（源视频帧率，不是处理速度）")
+        st.download_button("下载结果视频", video_path.read_bytes(), file_name="counted_video.mp4", mime="video/mp4")
+
+    with right:
+        st.subheader("车型分布")
+        chart = pd.DataFrame({"车辆数": types.to_numpy()}, index=[TYPES[x] for x in types.index])
+        st.bar_chart(chart)
+        st.dataframe(chart, width="stretch")
+
+    st.subheader(f"分时段交通流量 · 每 {interval} 秒")
+    st.bar_chart(flow, x="区间起点（秒）", y="过线车辆数")
+    st.caption("最后一个区间可能不足设定时长；柱高表示该区间实际过线次数，而非统一时长流率。")
+
+    if historical:
+        detail_tab, compare_tab = st.tabs(["过线事件明细", "V1.0 / V1.1 对比"])
+        with detail_tab:
+            show_details(df, flow, events_path, summary_path)
+        with compare_tab:
+            show_comparison()
+    else:
+        st.subheader("过线事件明细")
+        show_details(df, flow, events_path, summary_path)
+
+
+def show_details(df, flow, events_path, summary_path):
+    display = df.copy()
+    display["class_name"] = display["class_name"].map(TYPES)
+    if "crossing_class" in display:
+        display["crossing_class"] = display["crossing_class"].map(TYPES)
+    st.dataframe(display, width="stretch")
+    c1, c2, c3 = st.columns(3)
+    c1.download_button("下载过线明细 CSV", events_path.read_bytes(),
+                       file_name="crossing_events.csv", mime="text/csv")
+    c2.download_button("下载分时段流量 CSV", flow.to_csv(index=False).encode("utf-8-sig"),
+                       file_name="traffic_flow.csv", mime="text/csv")
+    if summary_path.is_file():
+        c3.download_button("下载车型汇总 CSV", summary_path.read_bytes(),
+                           file_name="vehicle_statistics.csv", mime="text/csv")
+
+
+
+def show_comparison():
+    comparison = {}
+    for label, directory in VERSIONS.items():
+        try:
+            other = read_events(directory / "crossing_events.csv")
+            counts = summarize(other)
+            directions = other["direction"].value_counts()
+            comparison[label] = {
+                **{TYPES[name]: int(counts[name]) for name in TYPES},
+                "向下": int(directions.get("向下", 0)),
+                "向上": int(directions.get("向上", 0)),
+                "合计": len(other),
+            }
+        except (ValueError, OSError, pd.errors.ParserError):
+            st.warning(f"{label} 的记录尚无法读取")
+    if comparison:
+        st.dataframe(pd.DataFrame(comparison), width="stretch")
+    st.caption("仅在两版本使用同一输入视频与计数线时，才能公平比较结果。")
+
+
+
+def first_frame(path):
+    cap = cv2.VideoCapture(str(path))
+    try:
+        ok, frame = cap.read()
+        if not ok:
+            raise ValueError("无法读取视频第一帧")
+        return frame
+    finally:
+        cap.release()
+
+
+def preview_upload(uploaded):
+    # Windows中先关闭临时写入句柄，OpenCV才能重新打开该文件。
+    suffix = Path(uploaded.name).suffix.lower()
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+        tmp.write(uploaded.getbuffer())
+        path = Path(tmp.name)
+    try:
+        return first_frame(path)
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def upload_analysis(interval):
+    st.subheader("新视频分析")
+    input_folder = ROOT / "data" / "input"
+    source = st.radio("视频来源", ["选择项目内视频", "上传本地视频"], horizontal=True)
+    uploaded = None
+    local_path = None
+    if source == "上传本地视频":
+        uploaded = st.file_uploader("选择道路视频", type=["mp4", "avi", "mov", "mkv"])
+        ready = uploaded is not None
+        original_name = Path(uploaded.name).name if ready else ""
+    else:
+        videos = sorted(
+            (p for p in input_folder.glob("*") if p.is_file() and p.suffix.lower() in VIDEO_SUFFIXES),
+            key=lambda p: p.name.lower(),
+        )
+        ready = bool(videos)
+        original_name = ""
+        if ready:
+            local_path = st.selectbox("选择项目内视频（data/input）", videos, format_func=lambda p: p.name)
+            original_name = local_path.name
+            st.caption(f"读取本地项目文件：{original_name}，无需重新上传。")
+        else:
+            st.warning(f"{input_folder} 中没有可用视频，请选择上传本地视频。")
+
+    st.markdown("**检测配置**")
+    c1, c2 = st.columns(2)
+    confidence = c1.slider("检测置信度", 0.10, 0.90, 0.25, 0.05)
+    image_size = c2.selectbox("模型输入尺寸", [416, 640, 960, 1280], index=1)
+    line_y = st.slider("检测线垂直位置（画面高度 %）", 5, 95, 62)
+    c1, c2 = st.columns(2)
+    left_x = c1.slider("左侧检测线横向范围（%）", 0, 100, (15, 44))
+    right_x = c2.slider("右侧检测线横向范围（%）", 0, 100, (58, 96))
+    config = CountingConfig(
+        confidence=confidence, image_size=image_size, line_y_ratio=line_y/100,
+        left_x_range=tuple(x/100 for x in left_x),
+        right_x_range=tuple(x/100 for x in right_x),
+    )
+    valid = True
+    try:
+        config.validate()
+    except ValueError as exc:
+        st.error(str(exc))
+        valid = False
+
+    if ready and valid:
+        with st.expander("检查检测线预览", expanded=True):
+            try:
+                frame = preview_upload(uploaded) if uploaded is not None else first_frame(local_path)
+                frame = draw_counting_lines(frame, config)
+                st.image(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), width="stretch",
+                         caption="黄色线为实际计数范围。请根据视频车道位置调整参数。")
+            except (OSError, ValueError, cv2.error) as exc:
+                st.error(f"预览读取失败：{exc}")
+                valid = False
+
+    if ready and valid:
+        show_manual_preview(uploaded, local_path, config)
+
+    st.caption("默认参数是根据样例画面预设的，请在预览中核对。当前计数器适用于固定摄像头、上下行车辆跨越水平线的场景。")
+    model = ROOT / "yolo26n.pt"
+    if not model.is_file():
+        st.error(f"找不到模型权重：{model}")
+        valid = False
+
+    if st.button("开始车辆检测与流量分析", type="primary", disabled=not (ready and valid)):
+        job = RUN_ROOT / (datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid4().hex[:8])
+        job.mkdir(parents=True, exist_ok=False)
+        suffix = Path(original_name).suffix.lower()
+        input_path = job / ("input" + suffix)
+        bar = st.progress(0.0, text="正在初始化模型...")
+
+        def update(done, total):
+            if total > 0:
+                bar.progress(min(1.0, done/total), text=f"已处理 {done} / {total} 帧")
+            else:
+                bar.progress(0.0, text=f"已处理 {done} 帧")
+
+        try:
+            if uploaded is not None:
+                input_path.write_bytes(uploaded.getbuffer())
+            else:
+                shutil.copyfile(local_path, input_path)
+
+            info = analyze_video(input_path, job, model, config, progress=update)
+            info["original_name"] = original_name
+            (job / "run_metadata.json").write_text(
+                json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            bar.progress(1.0, text="视频分析完成")
+            st.success("检测与统计已完成，结果已单独保存。")
+            try:
+                with st.spinner("正在生成浏览器兼容视频..."):
+                    make_browser_video(job / "counted_video.mp4", job / "browser_preview.mp4")
+            except (ImportError, OSError, subprocess.CalledProcessError) as exc:
+                st.warning(f"浏览器视频转换失败，仍可下载原始结果视频。{exc}")
+        except Exception as exc:
+            st.error("本次分析未完成，请根据错误信息排查。")
+            st.exception(exc)
+            st.caption(f"本次任务目录：{job}")
+
+    # 只展示已写入完整结果的任务；重启 Streamlit 后仍能查看。
+    runs = sorted(
+        [path.parent for path in RUN_ROOT.glob("*/run_metadata.json")
+         if (path.parent / "counted_video.mp4").is_file()
+         and (path.parent / "crossing_events.csv").is_file()],
+        key=lambda path: path.name, reverse=True,
+    )
+    if runs:
+        st.divider()
+        st.subheader("已保存的分析结果")
+
+        def job_label(path):
+            try:
+                details = json.loads((path / "run_metadata.json").read_text(encoding="utf-8"))
+                return f"{path.name} · {details.get('original_name', details.get('input_name', '视频'))}"
+            except (OSError, ValueError):
+                return path.name
+
+        job = st.selectbox("选择历史分析任务", runs, format_func=job_label,
+                           key=f"saved_runs_{runs[0].name}")
+        try:
+            info = json.loads((job / "run_metadata.json").read_text(encoding="utf-8"))
+            st.caption(f"文件：{info.get('original_name', info.get('input_name'))} · 设备：{info['device']} · "
+                       f"处理用时：{info['processing_seconds']:.2f} 秒 · "
+                       f"处理速度：{info['processing_fps']:.2f} 帧/秒（不含模型加载与转码）")
+            with st.expander("查看本次运行参数"):
+                st.json(info)
+                st.download_button("下载实验参数 JSON", (job / "run_metadata.json").read_bytes(),
+                                   file_name="run_metadata.json", mime="application/json")
+            if info["input_reported_frames"] > 0 and info["processed_frames"] < info["input_reported_frames"]:
+                st.warning("实际解码帧数小于视频报告的帧数，请检查源视频是否完整。")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            st.warning(f"无法读取运行参数：{exc}")
+        show_result(job, interval, historical=False)
+
+
+def main():
+    st.set_page_config(page_title="智慧交通流量分析", page_icon="🚗", layout="wide")
+    st.title("智慧交通流量分析平台")
+    st.caption("V2.0.3 · YOLO26n / ByteTrack · 双向过线计数 · 多帧置信度加权投票")
+    with st.sidebar:
+        st.header("分析配置")
+        mode = st.radio("功能", ["上传与自动分析", "历史实验对比"])
+        interval = st.selectbox("流量统计间隔（秒）", [5, 10, 15, 30], index=1)
+        if mode == "历史实验对比":
+            version = st.selectbox("选择实验版本", list(VERSIONS))
+    if mode == "上传与自动分析":
+        upload_analysis(interval)
+    else:
+        show_result(VERSIONS[version], interval, historical=True)
+
+
+if __name__ == "__main__":
+    main()

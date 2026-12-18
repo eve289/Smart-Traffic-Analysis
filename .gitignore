@@ -1,0 +1,25 @@
+# Python 缓存
+__pycache__/
+*.pyc
+
+# IDE 配置
+.vscode/
+
+# 虚拟环境及本地配置
+.venv/
+venv/
+.env
+
+# 视频及模型权重
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.pt
+*.onnx
+
+# 自动生成的实验结果
+outputs/
+
+# 本地备份文件
+*_backup.py
