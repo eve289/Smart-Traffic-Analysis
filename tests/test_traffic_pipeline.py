@@ -73,6 +73,15 @@ class Tensor:
 
 class MockedPipelineTest(unittest.TestCase):
     def test_pipeline_outputs_and_dashboard_aggregation(self):
+        self.check_pipeline(CountingConfig(), {"向上", "向下"})
+
+    def test_custom_pipeline_outputs_and_dashboard_aggregation(self):
+        config = CountingConfig(line_mode="custom", custom_lines=(
+            ((.15, .60), (.44, .65)), ((.58, .65), (.96, .60)),
+        ))
+        self.check_pipeline(config, {"正向", "反向"})
+
+    def check_pipeline(self, config, expected_directions):
         # 假视频与假跟踪结果，仅验证数据流程，不代表模型检测准确率。
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -146,7 +155,7 @@ class MockedPipelineTest(unittest.TestCase):
                 "streamlit": types.ModuleType("streamlit"),
             }):
                 progress = []
-                metadata = analyze_video(source, out, model, CountingConfig(),
+                metadata = analyze_video(source, out, model, config,
                                          progress=lambda done, total: progress.append((done, total)))
                 df = pd.read_csv(out / "crossing_events.csv")
                 self.assertEqual(metadata["processed_frames"], 4)
@@ -157,7 +166,8 @@ class MockedPipelineTest(unittest.TestCase):
                 self.assertEqual(progress[-1], (4, 4))
                 self.assertEqual(df.loc[df.track_id == 2, "class_name"].iloc[0], "truck")
                 self.assertEqual(df.loc[df.track_id == 2, "crossing_class"].iloc[0], "bus")
-                self.assertEqual(set(df.direction), {"向上", "向下"})
+                self.assertEqual(set(df.direction), expected_directions)
+                self.assertEqual(metadata["config"]["line_mode"], config.line_mode)
 
                 spec = importlib.util.spec_from_file_location("dashboard_test", ROOT / "dashboard" / "app.py")
                 app = importlib.util.module_from_spec(spec)

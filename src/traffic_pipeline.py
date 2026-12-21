@@ -9,6 +9,8 @@ import time
 
 import pandas as pd
 
+from counting_geometry import LineCrossingState
+
 VEHICLE_TYPES = ("car", "truck", "bus", "motorcycle")
 CLASS_IDS = [2, 3, 5, 7]
 EVENT_COLUMNS = [
@@ -25,15 +27,61 @@ class CountingConfig:
     left_x_range: tuple = (0.15, 0.44)
     right_x_range: tuple = (0.58, 0.96)
 
+    line_mode: str = "horizontal"
+    custom_lines: tuple = (
+        ((0.15, 0.62), (0.44, 0.62)),
+        ((0.58, 0.62), (0.96, 0.62)),
+    )
+
+    @property
+    def directions(self):
+        return ("向下", "向上") if self.line_mode == "horizontal" else ("正向", "反向")
+
     def validate(self):
         if not 0 < self.confidence <= 1:
             raise ValueError("置信度必须在 (0, 1] 内")
         if self.image_size <= 0 or not 0 < self.line_y_ratio < 1:
             raise ValueError("图像尺寸或检测线高度不正确")
-        a, b = self.left_x_range
-        c, d = self.right_x_range
-        if not 0 <= a < b < c < d <= 1:
-            raise ValueError("左右道路的检测线范围必须有效且互不重叠")
+        if self.line_mode == "horizontal":
+            a, b = self.left_x_range
+            c, d = self.right_x_range
+            if not 0 <= a < b < c < d <= 1:
+                raise ValueError("左右道路的检测线范围必须有效且互不重叠")
+        elif self.line_mode == "custom":
+            if len(self.custom_lines) not in (1, 2):
+                raise ValueError("任意角度模式支持一条或两条计数线")
+            for a, b in self.custom_lines:
+                if len(a) != 2 or len(b) != 2 or not all(
+                    math.isfinite(v) and 0 <= v <= 1 for v in (*a, *b)
+                ):
+                    raise ValueError("端点坐标必须在 0～1 范围内")
+                if tuple(a) == tuple(b):
+                    raise ValueError("同一计数线的 A、B 端点不能重合")
+        else:
+            raise ValueError("未知计数线模式")
+
+    def pixel_lines(self, width, height):
+        """返回 (名称, A, B)；计数、绘制与人工预览共用同一坐标转换。"""
+        if self.line_mode == "horizontal":
+            pairs = (
+                ((self.left_x_range[0], self.line_y_ratio),
+                 (self.left_x_range[1], self.line_y_ratio)),
+                ((self.right_x_range[0], self.line_y_ratio),
+                 (self.right_x_range[1], self.line_y_ratio)),
+            )
+            names = ("左侧道路", "右侧道路")
+        else:
+            pairs = self.custom_lines
+            names = ("计数线1", "计数线2")
+
+        def pixel(point):
+            x, y = point
+            return min(width - 1, int(width * x)), min(height - 1, int(height * y))
+
+        lines = [(name, pixel(a), pixel(b)) for name, (a, b) in zip(names, pairs)]
+        if self.line_mode == "custom" and any(a == b for _, a, b in lines):
+            raise ValueError("计数线端点在实际画面中重合，请扩大线段范围")
+        return lines
 
 
 class VehicleCounter:
@@ -43,6 +91,9 @@ class VehicleCounter:
         config.validate()
         self.config = config
         self.last_states = {}
+        self.custom_states = defaultdict(dict)
+        self._pixel_lines = None
+        self._frame_size = None
         self.counted_ids = set()
         self.direction_counts = Counter()
         self.class_votes = defaultdict(Counter)
@@ -69,29 +120,50 @@ class VehicleCounter:
 
         self.class_votes[track_id][class_name] += confidence
         self.observation_counts[track_id] += 1
-        road = self.road_segment(center_x / width)
-        above = center_y < int(height * self.config.line_y_ratio)
-        previous = self.last_states.get(track_id)
-
-        # 过线条件：道路范围一致、检测线两侧发生变化、ID未计数。
-        if previous is not None and road is not None and track_id not in self.counted_ids:
-            prev_above, prev_road = previous
-            if prev_road == road and prev_above != above:
-                direction = "向上" if above else "向下"
-                self.counted_ids.add(track_id)
-                self.direction_counts[direction] += 1
-                self.events.append({
-                    "frame": frame_number,
-                    "time_seconds": round((frame_number - 1) / fps, 3),
-                    "track_id": track_id,
-                    "crossing_class": class_name,
-                    "road_segment": road,
-                    "direction": direction,
-                    "confidence": round(confidence, 4),
-                })
-
-        self.last_states[track_id] = (above, road)
+        if self.config.line_mode == "horizontal":
+            # 原 V2.0.3 逻辑不变，以便复现实验。
+            road = self.road_segment(center_x / width)
+            above = center_y < int(height * self.config.line_y_ratio)
+            previous = self.last_states.get(track_id)
+            if previous is not None and road is not None and track_id not in self.counted_ids:
+                prev_above, prev_road = previous
+                if prev_road == road and prev_above != above:
+                    direction = "向上" if above else "向下"
+                    self.record_crossing(track_id, class_name, confidence, road,
+                                         direction, frame_number, fps)
+            self.last_states[track_id] = (above, road)
+        elif track_id not in self.counted_ids:
+            if self._frame_size != (width, height):
+                self._pixel_lines = self.config.pixel_lines(width, height)
+                self._frame_size = (width, height)
+                self.custom_states.clear()
+            hits = []
+            for index, (road, a, b) in enumerate(self._pixel_lines):
+                state = self.custom_states[track_id].setdefault(index, LineCrossingState())
+                hit = state.observe(a, b, (center_x, center_y))
+                if hit is not None:
+                    t, direction = hit
+                    hits.append((t, index, road, direction))
+            if hits:
+                # 同一次观测穿过两条线，只保留最先确认的过线。
+                _, _, road, direction = min(hits)
+                self.record_crossing(track_id, class_name, confidence, road,
+                                     direction, frame_number, fps)
+                self.custom_states.pop(track_id, None)
         return self.best_class(track_id)
+
+    def record_crossing(self, track_id, class_name, confidence, road, direction, frame_number, fps):
+        self.counted_ids.add(track_id)
+        self.direction_counts[direction] += 1
+        self.events.append({
+            "frame": frame_number,
+            "time_seconds": round((frame_number - 1) / fps, 3),
+            "track_id": track_id,
+            "crossing_class": class_name,
+            "road_segment": road,
+            "direction": direction,
+            "confidence": round(confidence, 4),
+        })
 
     def type_counts(self):
         return Counter(self.best_class(track_id) for track_id in self.counted_ids)
@@ -117,12 +189,16 @@ def draw_counting_lines(frame, config):
     import cv2
 
     height, width = frame.shape[:2]
-    y = int(height * config.line_y_ratio)
-    for bounds, label in [(config.left_x_range, "LEFT"), (config.right_x_range, "RIGHT")]:
-        x1, x2 = [min(width - 1, int(width * x)) for x in bounds]
-        cv2.line(frame, (x1, y), (x2, y), (0, 255, 255), 3)
-        cv2.putText(frame, label, (x1, max(15, y - 8)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2)
+    color = (0, 255, 255, 255) if frame.shape[2] == 4 else (0, 255, 255)
+    for index, (_, a, b) in enumerate(config.pixel_lines(width, height)):
+        cv2.line(frame, a, b, color, 3)
+        if config.line_mode == "horizontal":
+            labels = [("LEFT" if index == 0 else "RIGHT", a)]
+        else:
+            labels = [(f"L{index + 1} A", a), (f"L{index + 1} B", b)]
+        for label, (x, y) in labels:
+            cv2.putText(frame, label, (max(0, min(x, width - 66)), max(15, y - 8)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.65, color, 2)
     return frame
 
 
@@ -215,10 +291,11 @@ def analyze_video(input_path, output_dir, model_path, config, progress=None):
 
             draw_counting_lines(annotated, config)
             counts = counter.type_counts()
+            direction_labels = ("Down", "Up") if config.line_mode == "horizontal" else ("Positive", "Negative")
             labels = [
                 f"Total: {len(counter.counted_ids)}",
-                f"Down: {counter.direction_counts['向下']}",
-                f"Up: {counter.direction_counts['向上']}",
+                *[f"{label}: {counter.direction_counts[direction]}"
+                  for label, direction in zip(direction_labels, config.directions)],
                 *[f"{name.title()}: {counts[name]}" for name in VEHICLE_TYPES],
             ]
             scale = max(0.42, min(0.9, width / 1600))

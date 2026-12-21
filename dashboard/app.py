@@ -29,7 +29,7 @@ VERSIONS = {
     "V1.0 · 单帧分类": ROOT / "outputs" / "counting",
 }
 TYPES = {"car": "汽车", "truck": "卡车", "bus": "公交车", "motorcycle": "摩托车"}
-DIRECTIONS = ["向下", "向上"]
+DIRECTIONS = ["向下", "向上", "正向", "反向"]
 
 
 def read_events(path):
@@ -116,12 +116,16 @@ def manual_preview_target(uploaded, local_path, config):
         with local_path.open("rb") as source:
             for chunk in iter(lambda: source.read(1024 * 1024), b""):
                 digest.update(chunk)
-    geometry = {
-        "renderer": "manual-preview-v1",
-        "y": config.line_y_ratio,
-        "left": config.left_x_range,
-        "right": config.right_x_range,
-    }
+    if config.line_mode == "horizontal":
+        # 保留旧版缓存键，避免重复生成已存在的水平线预览。
+        geometry = {
+            "renderer": "manual-preview-v1",
+            "y": config.line_y_ratio,
+            "left": config.left_x_range,
+            "right": config.right_x_range,
+        }
+    else:
+        geometry = {"renderer": "custom-preview-v1", "lines": config.custom_lines}
     digest.update(json.dumps(geometry, sort_keys=True).encode("utf-8"))
     return MANUAL_PREVIEW_ROOT / ("lines_" + digest.hexdigest()[:24] + ".mp4")
 
@@ -144,25 +148,50 @@ def manual_line_filter(config):
     return ",".join(filters)
 
 
+def create_line_overlay(source, config, overlay_path):
+    """以原始帧尺寸画透明图层，避免对人工预览运行检测。"""
+    import numpy as np
+
+    height, width = first_frame(source).shape[:2]
+    overlay = draw_counting_lines(np.zeros((height, width, 4), dtype=np.uint8), config)
+    ok, encoded = cv2.imencode(".png", overlay)
+    if not ok:
+        raise ValueError("无法生成透明计数线图层")
+    overlay_path.write_bytes(encoded.tobytes())
+
+
 def make_manual_preview(source, target, config, ffmpeg_exe=None):
     """纯视频转码，只画两条线，不运行YOLO或跟踪器。"""
     if ffmpeg_exe is None:
         import imageio_ffmpeg
         ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
 
+    config.validate()
     target.parent.mkdir(parents=True, exist_ok=True)
     temp = target.with_name(target.stem + "_" + uuid4().hex + "_temp.mp4")
     try:
-        subprocess.run(
-            [
-                str(ffmpeg_exe), "-nostdin", "-y", "-loglevel", "error",
-                "-i", str(source), "-map", "0:v:0", "-an", "-sn", "-dn",
-                "-vf", manual_line_filter(config), "-c:v", "libx264",
+        command = [str(ffmpeg_exe), "-nostdin", "-y", "-loglevel", "error",
+                   "-i", str(source)]
+        with tempfile.TemporaryDirectory() as directory:
+            if config.line_mode == "horizontal":
+                command += ["-map", "0:v:0", "-vf", manual_line_filter(config)]
+            else:
+                # 透明 PNG 上仅绘制计数线和端点标记，FFmpeg 将其覆盖到每帧。
+                # 和第一帧预览、检测结果使用同一个 draw_counting_lines 函数。
+                overlay_path = Path(directory) / "lines.png"
+                create_line_overlay(source, config, overlay_path)
+                command += [
+                    "-i", str(overlay_path), "-filter_complex_threads", "1",
+                    "-filter_complex",
+                    "[0:v:0][1:v:0]overlay=0:0:repeatlast=1,pad=ceil(iw/2)*2:ceil(ih/2)*2[v]",
+                    "-map", "[v]",
+                ]
+            command += [
+                "-an", "-sn", "-dn", "-c:v", "libx264",
                 "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
                 "-fps_mode", "passthrough", "-movflags", "+faststart", str(temp),
-            ],
-            check=True, capture_output=True, text=True,
-        )
+            ]
+            subprocess.run(command, check=True, capture_output=True, text=True)
         temp.replace(target)
     finally:
         temp.unlink(missing_ok=True)
@@ -197,7 +226,7 @@ def show_manual_preview(uploaded, local_path, config):
             st.caption(f"本地保存：{target.relative_to(ROOT)}")
     except ImportError:
         st.error("缺少 imageio-ffmpeg。请在 yolo_vehicle 环境中运行 python -m pip install imageio-ffmpeg")
-    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, cv2.error, subprocess.CalledProcessError) as exc:
         st.error(f"生成带线视频失败：{exc}")
         if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
             st.code(exc.stderr[-2500:])
@@ -225,10 +254,22 @@ def show_result(folder, interval, historical=False):
     types = summarize(df)
     direction = df["direction"].value_counts().reindex(DIRECTIONS, fill_value=0)
 
+    # 支持旧版结果、新版水平结果以及新版任意角度结果（包括零车辆）。
+    custom = df["direction"].isin(["正向", "反向"]).any()
+    try:
+        info = json.loads((folder / "run_metadata.json").read_text(encoding="utf-8"))
+        custom = custom or info.get("config", {}).get("line_mode") == "custom"
+    except (OSError, ValueError, AttributeError):
+        pass
     a, b, c, d = st.columns(4)
     a.metric("过线车辆总数", len(df))
-    b.metric("向下行驶", int(direction["向下"]))
-    c.metric("向上行驶", int(direction["向上"]))
+    if custom:
+        b.metric("正向过线", int(direction["正向"]))
+        c.metric("反向过线", int(direction["反向"]))
+        st.caption("按各条线的 A→B 端点顺序：正向从负侧到正侧，反向相反。")
+    else:
+        b.metric("向下行驶", int(direction["向下"]))
+        c.metric("向上行驶", int(direction["向上"]))
     d.metric("视频时长", f"{duration:.2f} s")
 
     duplicate_count = int(df["track_id"].duplicated().sum())
@@ -374,15 +415,36 @@ def upload_analysis(interval):
     c1, c2 = st.columns(2)
     confidence = c1.slider("检测置信度", 0.10, 0.90, 0.25, 0.05)
     image_size = c2.selectbox("模型输入尺寸", [416, 640, 960, 1280], index=1)
-    line_y = st.slider("检测线垂直位置（画面高度 %）", 5, 95, 62)
-    c1, c2 = st.columns(2)
-    left_x = c1.slider("左侧检测线横向范围（%）", 0, 100, (15, 44))
-    right_x = c2.slider("右侧检测线横向范围（%）", 0, 100, (58, 96))
-    config = CountingConfig(
-        confidence=confidence, image_size=image_size, line_y_ratio=line_y/100,
-        left_x_range=tuple(x/100 for x in left_x),
-        right_x_range=tuple(x/100 for x in right_x),
-    )
+    mode = st.radio("计数线模式", ["水平计数线", "任意角度计数线"], horizontal=True)
+    if mode == "水平计数线":
+        line_y = st.slider("检测线垂直位置（画面高度 %）", 5, 95, 62)
+        c1, c2 = st.columns(2)
+        left_x = c1.slider("左侧检测线横向范围（%）", 0, 100, (15, 44))
+        right_x = c2.slider("右侧检测线横向范围（%）", 0, 100, (58, 96))
+        config = CountingConfig(
+            confidence=confidence, image_size=image_size, line_y_ratio=line_y/100,
+            left_x_range=tuple(x/100 for x in left_x),
+            right_x_range=tuple(x/100 for x in right_x),
+        )
+    else:
+        st.caption("X 从左到右、Y 从上到下，均为画面的百分比。调整 A、B 坐标即可旋转、移动和改变线段长度。")
+        line_count = st.selectbox("计数线数量", [1, 2])
+        custom_lines = []
+        defaults = ((15, 62, 44, 62), (58, 62, 96, 62))
+        for i in range(line_count):
+            st.markdown(f"**计数线 {i + 1}（L{i + 1}）**")
+            c1, c2, c3, c4 = st.columns(4)
+            ax, ay, bx, by = defaults[i]
+            ax = c1.slider("A · X (%)", 0, 100, ax, key=f"line_{i}_ax")
+            ay = c2.slider("A · Y (%)", 0, 100, ay, key=f"line_{i}_ay")
+            bx = c3.slider("B · X (%)", 0, 100, bx, key=f"line_{i}_bx")
+            by = c4.slider("B · Y (%)", 0, 100, by, key=f"line_{i}_by")
+            custom_lines.append(((ax/100, ay/100), (bx/100, by/100)))
+        config = CountingConfig(
+            confidence=confidence, image_size=image_size,
+            line_mode="custom", custom_lines=tuple(custom_lines),
+        )
+        st.caption("面向 A→B，正向从线的左侧穿到右侧，反向相反。每个跟踪 ID 最多计数一次（跨两条线也不重复计数）。")
     valid = True
     try:
         config.validate()
@@ -404,7 +466,7 @@ def upload_analysis(interval):
     if ready and valid:
         show_manual_preview(uploaded, local_path, config)
 
-    st.caption("默认参数是根据样例画面预设的，请在预览中核对。当前计数器适用于固定摄像头、上下行车辆跨越水平线的场景。")
+    st.caption("默认线位置仅为示例，请在预览中核对。建议使用固定摄像机；任意角度线仅统计选定道路断面的过线车辆，不代表整个交叉口流量。")
     model = ROOT / "yolo26n.pt"
     if not model.is_file():
         st.error(f"找不到模型权重：{model}")
@@ -485,7 +547,7 @@ def upload_analysis(interval):
 def main():
     st.set_page_config(page_title="智慧交通流量分析", page_icon="🚗", layout="wide")
     st.title("智慧交通流量分析平台")
-    st.caption("V2.0.3 · YOLO26n / ByteTrack · 双向过线计数 · 多帧置信度加权投票")
+    st.caption("V2.1 · YOLO26n / ByteTrack · 任意角度双向过线计数 · 多帧置信度加权投票")
     with st.sidebar:
         st.header("分析配置")
         mode = st.radio("功能", ["上传与自动分析", "历史实验对比"])
