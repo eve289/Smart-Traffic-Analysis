@@ -11,6 +11,7 @@ import time
 import pandas as pd
 
 from counting_geometry import LineCrossingState
+from roi_geometry import make_pixel_roi, offset_boxes, validate_roi_ranges
 from tracking_diagnostics import (TRACKER_PROFILES, VEHICLE_CLASSES, DiagnosticsRecorder,
                                   extract_boxes, tracker_argument, tracker_snapshot)
 
@@ -41,11 +42,17 @@ class CountingConfig:
     show_detection_boxes: bool = False
     show_statistics_panel: bool = True
 
+    roi_enabled: bool = False
+    roi_x_range: tuple = (0.10, 0.98)
+    roi_y_range: tuple = (0.25, 0.98)
+
     @property
     def directions(self):
         return ("向下", "向上") if self.line_mode == "horizontal" else ("正向", "反向")
 
     def validate(self):
+        if self.roi_enabled:
+            validate_roi_ranges(self.roi_x_range, self.roi_y_range)
         if self.tracker_profile not in TRACKER_PROFILES:
             raise ValueError("未知跟踪器配置")
         if self.show_detection_boxes and not self.diagnostics:
@@ -94,6 +101,13 @@ class CountingConfig:
         if self.line_mode == "custom" and any(a == b for _, a, b in lines):
             raise ValueError("计数线端点在实际画面中重合，请扩大线段范围")
         return lines
+
+    def pixel_roi(self, width, height):
+        """关闭 ROI 时完全保留原画面输入；开启时检查全部计数线。"""
+        if not self.roi_enabled:
+            return None
+        return make_pixel_roi(width, height, self.roi_x_range,
+                              self.roi_y_range, self.pixel_lines(width, height))
 
 
 class VehicleCounter:
@@ -214,6 +228,17 @@ def draw_counting_lines(frame, config):
     return frame
 
 
+def draw_roi_boundary(frame, roi):
+    """只用于检测配置预览与检测结果，人工计数预览不添加此框。"""
+    if roi is not None:
+        import cv2
+        color = (255, 255, 0)  # BGR 青色
+        cv2.rectangle(frame, (roi.x0, roi.y0), (roi.x1-1, roi.y1-1), color, 2)
+        cv2.putText(frame, "ROI", (roi.x0, max(15, roi.y0-6)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, color, 2)
+    return frame
+
+
 def analyze_video(input_path, output_dir, model_path, config, progress=None):
     """分析单段本地视频，输出独立结果目录。progress(done, total) 可选。"""
     import cv2
@@ -266,6 +291,8 @@ def analyze_video(input_path, output_dir, model_path, config, progress=None):
     stack = ExitStack()
     diagnostics = None
     diagnostic_summary = None
+    source_size = None
+    roi = None
     try:
         if config.diagnostics:
             diagnostics = stack.enter_context(DiagnosticsRecorder(output_dir))
@@ -288,6 +315,8 @@ def analyze_video(input_path, output_dir, model_path, config, progress=None):
             frame_number += 1
             height, width = frame.shape[:2]
             if writer is None:
+                source_size = (width, height)
+                roi = config.pixel_roi(width, height)
                 out_width, out_height = width + width % 2, height + height % 2
                 writer = cv2.VideoWriter(
                     str(video_path), cv2.VideoWriter_fourcc(*"mp4v"),
@@ -295,17 +324,22 @@ def analyze_video(input_path, output_dir, model_path, config, progress=None):
                 )
                 if not writer.isOpened():
                     raise RuntimeError("无法创建输出视频")
+            elif source_size != (width, height):
+                raise ValueError("视频中出现了变化的帧尺寸")
 
+            inference_frame = roi.crop(frame) if roi is not None else frame
+            offset = roi.offset if roi is not None else (0, 0)
             result = model.track(
-                frame, persist=True, tracker=tracker, classes=CLASS_IDS,
+                inference_frame, persist=True, tracker=tracker, classes=CLASS_IDS,
                 conf=config.confidence, imgsz=config.image_size, device=device,
                 verbose=False,
             )[0]
 
             annotated = frame.copy()
-            tracked = extract_boxes(result, tracked=True)
+            # Ultralytics xyxy 已对应输入图像像素，ROI 只需平移，无需再次缩放。
+            tracked = offset_boxes(extract_boxes(result, tracked=True), offset)
             if diagnostics is not None:
-                detections = diagnostics.record(tracked, frame_number, fps)
+                detections = diagnostics.record(tracked, frame_number, fps, detection_offset=offset)
                 if config.show_detection_boxes:
                     for _, name, conf, (x1, y1, x2, y2) in detections:
                         cv2.rectangle(annotated, (int(x1), int(y1)), (int(x2), int(y2)), (0, 165, 255), 1)
@@ -323,6 +357,7 @@ def analyze_video(input_path, output_dir, model_path, config, progress=None):
                             cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0), 2)
                 cv2.circle(annotated, (int(cx), int(cy)), 5, (0, 0, 255), -1)
 
+            draw_roi_boundary(annotated, roi)
             draw_counting_lines(annotated, config)
             if config.show_statistics_panel:
                 counts = counter.type_counts()
@@ -375,6 +410,15 @@ def analyze_video(input_path, output_dir, model_path, config, progress=None):
         "ultralytics_version": getattr(ultralytics, "__version__", None),
         "diagnostics_summary": diagnostic_summary, "device": device_name,
         "config": asdict(config), "input_reported_frames": expected_frames,
+        "detection_region": {
+            "mode": "roi_crop" if roi is not None else "full_frame",
+            "source_width": source_size[0], "source_height": source_size[1],
+            "inference_width": roi.width if roi is not None else source_size[0],
+            "inference_height": roi.height if roi is not None else source_size[1],
+            "roi_xyxy": roi.xyxy if roi is not None else None,
+            "roi_bounds": "right_bottom_exclusive",
+            "box_coordinate_space": "source_frame_pixels",
+        },
         "processed_frames": frame_number, "source_fps": fps,
         "duration_seconds": frame_number / fps, "processing_seconds": elapsed,
         "processing_fps": frame_number / elapsed if elapsed > 0 else None,
