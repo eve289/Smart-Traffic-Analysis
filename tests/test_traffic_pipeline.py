@@ -81,6 +81,12 @@ class MockedPipelineTest(unittest.TestCase):
         ))
         self.check_pipeline(config, {"正向", "反向"})
 
+    def test_pipeline_with_diagnostics_and_sensitive_tracker(self):
+        self.check_pipeline(CountingConfig(
+            diagnostics=True, show_detection_boxes=True,
+            show_statistics_panel=False, tracker_profile="bytetrack_sensitive",
+        ), {"向上", "向下"})
+
     def check_pipeline(self, config, expected_directions):
         # 假视频与假跟踪结果，仅验证数据流程，不代表模型检测准确率。
         with tempfile.TemporaryDirectory() as tmp:
@@ -131,10 +137,27 @@ class MockedPipelineTest(unittest.TestCase):
             class FakeYOLO:
                 def __init__(self, *args):
                     self.index = 0
+                    self.callbacks = []
+
+                def add_callback(self, name, callback):
+                    if name != "on_predict_postprocess_end":
+                        raise AssertionError(name)
+                    self.callbacks.append(callback)
 
                 def track(self, *args, **kwargs):
                     xyxy, cls = records[self.index]
                     self.index += 1
+                    names = {2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
+                    raw = types.SimpleNamespace(
+                        boxes=types.SimpleNamespace(
+                            xyxy=Tensor(xyxy + [[10, 10, 15, 15]]),
+                            id=None, cls=Tensor(cls + [3]), conf=Tensor([.8, .9, .16]),
+                        ), names=names,
+                    )
+                    for callback in self.callbacks:
+                        callback(types.SimpleNamespace(results=[raw]))
+                    if config.tracker_profile == "bytetrack_sensitive":
+                        assert Path(kwargs["tracker"]).name == "tracker_config.yaml"
                     boxes = types.SimpleNamespace(
                         xyxy=Tensor(xyxy), id=Tensor([2, 1]),
                         cls=Tensor(cls), conf=Tensor([.8, .9]),
@@ -168,6 +191,22 @@ class MockedPipelineTest(unittest.TestCase):
                 self.assertEqual(df.loc[df.track_id == 2, "crossing_class"].iloc[0], "bus")
                 self.assertEqual(set(df.direction), expected_directions)
                 self.assertEqual(metadata["config"]["line_mode"], config.line_mode)
+                if config.diagnostics:
+                    self.assertEqual(metadata["diagnostics_summary"]["detection_boxes"], 12)
+                    self.assertEqual(metadata["diagnostics_summary"]["tracked_boxes"], 8)
+                    self.assertEqual(metadata["diagnostics_summary"]["unique_track_ids"], 2)
+                    detections = pd.read_csv(out / "detections.csv")
+                    self.assertEqual(len(detections), 12)
+                    self.assertEqual((detections.class_name == "motorcycle").sum(), 4)
+                    frames = pd.read_csv(out / "frame_diagnostics.csv")
+                    self.assertEqual(frames.detection_minus_tracked.tolist(), [1]*4)
+                    tracks = pd.read_csv(out / "track_summary.csv")
+                    self.assertEqual(tracks.observed_frames.tolist(), [4, 4])
+                    self.assertEqual(tracks.counted.tolist(), [1, 1])
+                    self.assertEqual(len(pd.read_csv(out / "tracked_boxes.csv")), 8)
+                    self.assertIn("track_buffer: 60", (out / "tracker_config.yaml").read_text())
+                else:
+                    self.assertFalse((out / "detections.csv").exists())
 
                 spec = importlib.util.spec_from_file_location("dashboard_test", ROOT / "dashboard" / "app.py")
                 app = importlib.util.module_from_spec(spec)
