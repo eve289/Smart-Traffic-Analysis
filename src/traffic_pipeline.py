@@ -1,6 +1,7 @@
 """可复用的视频分析模块：YOLO检测、ByteTrack跟踪、过线计数和车型投票。"""
 
 from collections import Counter, defaultdict
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from pathlib import Path
 import json
@@ -10,6 +11,8 @@ import time
 import pandas as pd
 
 from counting_geometry import LineCrossingState
+from tracking_diagnostics import (TRACKER_PROFILES, VEHICLE_CLASSES, DiagnosticsRecorder,
+                                  extract_boxes, tracker_argument, tracker_snapshot)
 
 VEHICLE_TYPES = ("car", "truck", "bus", "motorcycle")
 CLASS_IDS = [2, 3, 5, 7]
@@ -33,11 +36,20 @@ class CountingConfig:
         ((0.58, 0.62), (0.96, 0.62)),
     )
 
+    tracker_profile: str = "bytetrack_default"
+    diagnostics: bool = False
+    show_detection_boxes: bool = False
+    show_statistics_panel: bool = True
+
     @property
     def directions(self):
         return ("向下", "向上") if self.line_mode == "horizontal" else ("正向", "反向")
 
     def validate(self):
+        if self.tracker_profile not in TRACKER_PROFILES:
+            raise ValueError("未知跟踪器配置")
+        if self.show_detection_boxes and not self.diagnostics:
+            raise ValueError("显示检测框需要开启诊断日志")
         if not 0 < self.confidence <= 1:
             raise ValueError("置信度必须在 (0, 1] 内")
         if self.image_size <= 0 or not 0 < self.line_y_ratio < 1:
@@ -206,6 +218,7 @@ def analyze_video(input_path, output_dir, model_path, config, progress=None):
     """分析单段本地视频，输出独立结果目录。progress(done, total) 可选。"""
     import cv2
     import torch
+    import ultralytics
     from ultralytics import YOLO
 
     config.validate()
@@ -223,20 +236,41 @@ def analyze_video(input_path, output_dir, model_path, config, progress=None):
     events_path = output_dir / "crossing_events.csv"
     stats_path = output_dir / "vehicle_statistics.csv"
     metadata_path = output_dir / "run_metadata.json"
-    if any(p.exists() for p in (video_path, events_path, stats_path, metadata_path)):
+    if any(p.exists() for p in (video_path, events_path, stats_path, metadata_path,
+                                *(output_dir / name for name in (
+                                    "tracker_config.yaml", "detections.csv", "tracked_boxes.csv",
+                                    "frame_diagnostics.csv", "track_summary.csv")))):
         raise FileExistsError("结果目录已有分析文件，请使用新的结果目录")
 
     # 每次重新初始化模型和跟踪器，避免不同视频的ID或跟踪状态混用。
     device = 0 if torch.cuda.is_available() else "cpu"
     device_name = torch.cuda.get_device_name(0) if device == 0 else "CPU"
     model = YOLO(str(model_path))
+    # 只接受 COCO 车辆类别索引兼容的检测模型；旧版测试桩不暴露 names。
+    names = getattr(model, "names", None)
+    if names is not None and any(
+        (names.get(i) if isinstance(names, dict) else (names[i] if len(names) > i else None)) != name
+        for i, name in VEHICLE_CLASSES.items()
+    ):
+        raise ValueError("模型的车辆类别索引与 COCO 不兼容")
     counter = VehicleCounter(config)
+    tracker_file = tracker_snapshot(config.tracker_profile, ultralytics, output_dir)
+    tracker = tracker_argument(config.tracker_profile)
+    if tracker_file is not None:
+        tracker = str(output_dir / tracker_file)
 
     cap = cv2.VideoCapture(str(input_path))
     writer = None
     frame_number = 0
     start = time.perf_counter()
+    stack = ExitStack()
+    diagnostics = None
+    diagnostic_summary = None
     try:
+        if config.diagnostics:
+            diagnostics = stack.enter_context(DiagnosticsRecorder(output_dir))
+            # model.track 首次调用时才会注册官方跟踪回调。
+            model.add_callback("on_predict_postprocess_end", diagnostics.capture)
         if not cap.isOpened():
             raise ValueError("无法打开视频，请尝试常见编码的 MP4 文件")
 
@@ -263,49 +297,50 @@ def analyze_video(input_path, output_dir, model_path, config, progress=None):
                     raise RuntimeError("无法创建输出视频")
 
             result = model.track(
-                frame, persist=True, tracker="bytetrack.yaml", classes=CLASS_IDS,
+                frame, persist=True, tracker=tracker, classes=CLASS_IDS,
                 conf=config.confidence, imgsz=config.image_size, device=device,
                 verbose=False,
             )[0]
 
             annotated = frame.copy()
-            boxes = result.boxes
-            if boxes is not None and boxes.id is not None:
-                for box, tid, cls, conf in zip(
-                    boxes.xyxy.cpu().tolist(), boxes.id.int().cpu().tolist(),
-                    boxes.cls.int().cpu().tolist(), boxes.conf.cpu().tolist(),
-                ):
-                    name = result.names[int(cls)]
-                    x1, y1, x2, y2 = box
-                    cx, cy = (x1 + x2) / 2, y2
-                    voted = counter.observe(
-                        int(tid), name, float(conf), cx, cy,
-                        width, height, frame_number, fps,
-                    )
-                    if voted is None:
-                        continue
-                    cv2.rectangle(annotated, (int(x1), int(y1)), (int(x2), int(y2)), (0, 255, 0), 2)
-                    cv2.putText(annotated, f"ID:{tid} {voted}", (int(x1), max(20, int(y1)-8)),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0), 2)
-                    cv2.circle(annotated, (int(cx), int(cy)), 5, (0, 0, 255), -1)
+            tracked = extract_boxes(result, tracked=True)
+            if diagnostics is not None:
+                detections = diagnostics.record(tracked, frame_number, fps)
+                if config.show_detection_boxes:
+                    for _, name, conf, (x1, y1, x2, y2) in detections:
+                        cv2.rectangle(annotated, (int(x1), int(y1)), (int(x2), int(y2)), (0, 165, 255), 1)
+                        cv2.putText(annotated, f"DET {name} {conf:.2f}",
+                                    (int(x1), max(12, int(y1)-23)),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 165, 255), 1)
+            for tid, name, conf, (x1, y1, x2, y2) in tracked:
+                cx, cy = (x1 + x2) / 2, y2
+                voted = counter.observe(tid, name, conf, cx, cy,
+                                       width, height, frame_number, fps)
+                if voted is None:
+                    continue
+                cv2.rectangle(annotated, (int(x1), int(y1)), (int(x2), int(y2)), (0, 255, 0), 2)
+                cv2.putText(annotated, f"ID:{tid} {voted}", (int(x1), max(20, int(y1)-8)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0), 2)
+                cv2.circle(annotated, (int(cx), int(cy)), 5, (0, 0, 255), -1)
 
             draw_counting_lines(annotated, config)
-            counts = counter.type_counts()
-            direction_labels = ("Down", "Up") if config.line_mode == "horizontal" else ("Positive", "Negative")
-            labels = [
-                f"Total: {len(counter.counted_ids)}",
-                *[f"{label}: {counter.direction_counts[direction]}"
-                  for label, direction in zip(direction_labels, config.directions)],
-                *[f"{name.title()}: {counts[name]}" for name in VEHICLE_TYPES],
-            ]
-            scale = max(0.42, min(0.9, width / 1600))
-            spacing = max(19, round(33 * scale / 0.8))
-            panel_width = max(150, round(300 * scale / 0.8))
-            cv2.rectangle(annotated, (8, 8), (panel_width, 18 + spacing * len(labels)),
-                          (25, 25, 25), -1)
-            for index, label in enumerate(labels):
-                cv2.putText(annotated, label, (18, 12 + spacing * (index + 1)),
-                            cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255), 2)
+            if config.show_statistics_panel:
+                counts = counter.type_counts()
+                direction_labels = ("Down", "Up") if config.line_mode == "horizontal" else ("Positive", "Negative")
+                labels = [
+                    f"Total: {len(counter.counted_ids)}",
+                    *[f"{label}: {counter.direction_counts[direction]}"
+                      for label, direction in zip(direction_labels, config.directions)],
+                    *[f"{name.title()}: {counts[name]}" for name in VEHICLE_TYPES],
+                ]
+                scale = max(0.42, min(0.9, width / 1600))
+                spacing = max(19, round(33 * scale / 0.8))
+                panel_width = max(150, round(300 * scale / 0.8))
+                cv2.rectangle(annotated, (8, 8), (panel_width, 18 + spacing * len(labels)),
+                              (25, 25, 25), -1)
+                for index, label in enumerate(labels):
+                    cv2.putText(annotated, label, (18, 12 + spacing * (index + 1)),
+                                cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255), 2)
 
             # MP4要求偶数尺寸；若源帧为奇数尺寸，仅在输出右侧/底部补齐。
             if annotated.shape[1] != out_width or annotated.shape[0] != out_height:
@@ -317,7 +352,10 @@ def analyze_video(input_path, output_dir, model_path, config, progress=None):
             if progress and (frame_number == 1 or frame_number % 5 == 0):
                 progress(frame_number, expected_frames)
 
+        if diagnostics is not None:
+            diagnostic_summary = diagnostics.finish(counter)
     finally:
+        stack.close()
         cap.release()
         if writer is not None:
             writer.release()
@@ -332,7 +370,10 @@ def analyze_video(input_path, output_dir, model_path, config, progress=None):
     summary.to_csv(stats_path, index=False, encoding="utf-8-sig")
     metadata = {
         "input_name": input_path.name, "model": model_path.name,
-        "tracker": "ByteTrack", "device": device_name,
+        "tracker": "BoT-SORT" if config.tracker_profile == "botsort_default" else "ByteTrack",
+        "tracker_profile": config.tracker_profile, "tracker_config": tracker_file,
+        "ultralytics_version": getattr(ultralytics, "__version__", None),
+        "diagnostics_summary": diagnostic_summary, "device": device_name,
         "config": asdict(config), "input_reported_frames": expected_frames,
         "processed_frames": frame_number, "source_fps": fps,
         "duration_seconds": frame_number / fps, "processing_seconds": elapsed,

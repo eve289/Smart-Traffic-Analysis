@@ -29,6 +29,12 @@ VERSIONS = {
     "V1.0 · 单帧分类": ROOT / "outputs" / "counting",
 }
 TYPES = {"car": "汽车", "truck": "卡车", "bus": "公交车", "motorcycle": "摩托车"}
+TRACKER_LABELS = {
+    "bytetrack_default": "ByteTrack · 原版（对照组）",
+    "bytetrack_sensitive": "ByteTrack · 灵敏配置（实验）",
+    "botsort_default": "BoT-SORT · 默认配置（实验）",
+}
+MODEL_NAMES = ("yolo26n.pt", "yolo26s.pt", "yolo26m.pt")
 DIRECTIONS = ["向下", "向上", "正向", "反向"]
 
 
@@ -233,6 +239,52 @@ def show_manual_preview(uploaded, local_path, config):
 
 
 
+def count_chart(df, x, y):
+    """固定零基线和整数刻度，避免零流量或图形缩放造成误判。"""
+    import altair as alt
+
+    upper = max(1, math.ceil(float(df[y].max()) * 1.1)) if not df.empty else 1
+    chart = alt.Chart(df).mark_bar().encode(
+        x=alt.X(x, type="ordinal", sort=None, axis=alt.Axis(labelAngle=0)),
+        y=alt.Y(y, type="quantitative", scale=alt.Scale(domain=[0, upper]),
+                axis=alt.Axis(tickMinStep=1, format="d")),
+        tooltip=[x, y],
+    )
+    st.altair_chart(chart, width="stretch")
+
+
+def show_diagnostics(folder):
+    path = folder / "frame_diagnostics.csv"
+    if not path.is_file():
+        return
+    with st.expander("检测与跟踪诊断"):
+        try:
+            frames = pd.read_csv(path, encoding="utf-8-sig")
+            tracks = pd.read_csv(folder / "track_summary.csv", encoding="utf-8-sig")
+            a, b, c = st.columns(3)
+            a.metric("检测框累计数", int(frames["detection_count"].sum()))
+            b.metric("带 ID 框累计数", int(frames["tracked_count"].sum()))
+            c.metric("不同跟踪 ID 数", len(tracks))
+            st.caption("累计框数是逐帧观测次数，不是车辆数。检测结果在置信度过滤和 NMS 之后、跟踪之前采集。框数差仅是诊断线索，不能等同漏计车辆数。")
+            st.line_chart(frames, x="time_seconds", y=["detection_count", "tracked_count"])
+            st.caption("跟踪 ID 生命周期：空缺帧数仅计算首次与末次观测之间；ID 数也不等同真实车辆数。")
+            st.dataframe(tracks, width="stretch")
+            for name, label in (
+                ("detections.csv", "下载跟踪前检测框 CSV"),
+                ("tracked_boxes.csv", "下载带 ID 跟踪框 CSV"),
+                ("frame_diagnostics.csv", "下载逐帧诊断 CSV"),
+                ("track_summary.csv", "下载 ID 生命周期 CSV"),
+                ("tracker_config.yaml", "下载实际跟踪器 YAML"),
+            ):
+                file = folder / name
+                if file.is_file():
+                    st.download_button(label, file.read_bytes(), file_name=name,
+                                       mime="text/csv" if name.endswith(".csv") else "text/plain",
+                                       key="diagnostic_" + name)
+        except (OSError, ValueError, KeyError) as exc:
+            st.warning(f"诊断文件读取失败：{exc}")
+
+
 def show_result(folder, interval, historical=False):
     events_path = folder / "crossing_events.csv"
     video_path = folder / "counted_video.mp4"
@@ -303,16 +355,22 @@ def show_result(folder, interval, historical=False):
                 finally:
                     cap.release()
         st.caption(f"{frames} 帧 · {fps:.2f} FPS（源视频帧率，不是处理速度）")
-        st.download_button("下载结果视频", video_path.read_bytes(), file_name="counted_video.mp4", mime="video/mp4")
+        # 优先下载已转码的 H.264 视频；原始 mp4v 保留在任务目录。
+        download_path = preview_path if fresh else video_path
+        if not fresh and preview_path.is_file() and preview_path.stat().st_mtime >= video_path.stat().st_mtime:
+            download_path = preview_path
+        st.download_button("下载结果视频", download_path.read_bytes(),
+                           file_name=download_path.name, mime="video/mp4")
+        st.caption(f"本地结果目录：{folder}")
 
     with right:
         st.subheader("车型分布")
         chart = pd.DataFrame({"车辆数": types.to_numpy()}, index=[TYPES[x] for x in types.index])
-        st.bar_chart(chart)
+        count_chart(chart.rename_axis("车型").reset_index(), "车型", "车辆数")
         st.dataframe(chart, width="stretch")
 
     st.subheader(f"分时段交通流量 · 每 {interval} 秒")
-    st.bar_chart(flow, x="区间起点（秒）", y="过线车辆数")
+    count_chart(flow, "区间起点（秒）", "过线车辆数")
     st.caption("最后一个区间可能不足设定时长；柱高表示该区间实际过线次数，而非统一时长流率。")
 
     if historical:
@@ -324,6 +382,7 @@ def show_result(folder, interval, historical=False):
     else:
         st.subheader("过线事件明细")
         show_details(df, flow, events_path, summary_path)
+        show_diagnostics(folder)
 
 
 def show_details(df, flow, events_path, summary_path):
@@ -412,6 +471,26 @@ def upload_analysis(interval):
             st.warning(f"{input_folder} 中没有可用视频，请选择上传本地视频。")
 
     st.markdown("**检测配置**")
+    # 不自动下载权重，避免启动网页时触发网络请求。
+    weights = {name: next((p for p in (ROOT / name, ROOT / "models" / name) if p.is_file()), None)
+               for name in MODEL_NAMES}
+    c1, c2 = st.columns(2)
+    model_name = c1.selectbox("检测模型", MODEL_NAMES,
+                              format_func=lambda name: name + ("（未安装）" if weights[name] is None else ""))
+    model = weights[model_name]
+    tracker_profile = c2.selectbox("跟踪策略", list(TRACKER_LABELS),
+                                    format_func=TRACKER_LABELS.get)
+    if tracker_profile == "bytetrack_sensitive":
+        st.caption("实验配置允许较低分数建立及维持轨迹，延长丢失轨迹缓冲；可能引入误检或错误关联。")
+    with st.expander("诊断与视频显示", expanded=False):
+        diagnostics = st.checkbox("保存检测与跟踪诊断日志", value=True)
+        show_detection_boxes = st.checkbox("叠加橙色检测框（跟踪前）",
+                                            value=False, disabled=not diagnostics) and diagnostics
+        show_statistics_panel = st.checkbox("显示视频左上角统计面板", value=True)
+        st.caption("绿色框及红色底边中心点用于跟踪和计数；橙框仅表示检测，不参与计数。诊断不会额外运行一遍 YOLO。")
+    options = dict(tracker_profile=tracker_profile, diagnostics=diagnostics,
+                   show_detection_boxes=show_detection_boxes,
+                   show_statistics_panel=show_statistics_panel)
     c1, c2 = st.columns(2)
     confidence = c1.slider("检测置信度", 0.10, 0.90, 0.25, 0.05)
     image_size = c2.selectbox("模型输入尺寸", [416, 640, 960, 1280], index=1)
@@ -424,7 +503,7 @@ def upload_analysis(interval):
         config = CountingConfig(
             confidence=confidence, image_size=image_size, line_y_ratio=line_y/100,
             left_x_range=tuple(x/100 for x in left_x),
-            right_x_range=tuple(x/100 for x in right_x),
+            right_x_range=tuple(x/100 for x in right_x), **options,
         )
     else:
         st.caption("X 从左到右、Y 从上到下，均为画面的百分比。调整 A、B 坐标即可旋转、移动和改变线段长度。")
@@ -442,7 +521,7 @@ def upload_analysis(interval):
             custom_lines.append(((ax/100, ay/100), (bx/100, by/100)))
         config = CountingConfig(
             confidence=confidence, image_size=image_size,
-            line_mode="custom", custom_lines=tuple(custom_lines),
+            line_mode="custom", custom_lines=tuple(custom_lines), **options,
         )
         st.caption("面向 A→B，正向从线的左侧穿到右侧，反向相反。每个跟踪 ID 最多计数一次（跨两条线也不重复计数）。")
     valid = True
@@ -467,9 +546,8 @@ def upload_analysis(interval):
         show_manual_preview(uploaded, local_path, config)
 
     st.caption("默认线位置仅为示例，请在预览中核对。建议使用固定摄像机；任意角度线仅统计选定道路断面的过线车辆，不代表整个交叉口流量。")
-    model = ROOT / "yolo26n.pt"
-    if not model.is_file():
-        st.error(f"找不到模型权重：{model}")
+    if model is None:
+        st.warning(f"未找到 {model_name}。请将官方权重放到项目根目录或 models/ 后重试。")
         valid = False
 
     if st.button("开始车辆检测与流量分析", type="primary", disabled=not (ready and valid)):
@@ -531,6 +609,7 @@ def upload_analysis(interval):
         try:
             info = json.loads((job / "run_metadata.json").read_text(encoding="utf-8"))
             st.caption(f"文件：{info.get('original_name', info.get('input_name'))} · 设备：{info['device']} · "
+                       f"模型：{info.get('model', '未知')} · 跟踪：{info.get('tracker_profile', info.get('tracker', '未知'))} · "
                        f"处理用时：{info['processing_seconds']:.2f} 秒 · "
                        f"处理速度：{info['processing_fps']:.2f} 帧/秒（不含模型加载与转码）")
             with st.expander("查看本次运行参数"):
@@ -547,7 +626,7 @@ def upload_analysis(interval):
 def main():
     st.set_page_config(page_title="智慧交通流量分析", page_icon="🚗", layout="wide")
     st.title("智慧交通流量分析平台")
-    st.caption("V2.1 · YOLO26n / ByteTrack · 任意角度双向过线计数 · 多帧置信度加权投票")
+    st.caption("V2.2 · 可选 YOLO26 模型和跟踪策略 · 任意角度计数 · 检测与跟踪诊断")
     with st.sidebar:
         st.header("分析配置")
         mode = st.radio("功能", ["上传与自动分析", "历史实验对比"])
