@@ -47,6 +47,8 @@ class ManualPreviewTests(unittest.TestCase):
             source.write_bytes(b"video A")
             a = self.app.manual_preview_target(None, source, self.config)
             self.assertEqual(a, self.app.manual_preview_target(None, source, replace(self.config, confidence=.5)))
+            self.assertEqual(a, self.app.manual_preview_target(None, source, replace(
+                self.config, roi_enabled=True, roi_x_range=(.1, .95), roi_y_range=(.35, .95))))
             self.assertNotEqual(a, self.app.manual_preview_target(None, source, replace(self.config, line_y_ratio=.7)))
             self.assertNotEqual(a, self.app.manual_preview_target(None, source, replace(self.config, left_x_range=(.2,.52))))
             source.write_bytes(b"video B")

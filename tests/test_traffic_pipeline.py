@@ -87,6 +87,21 @@ class MockedPipelineTest(unittest.TestCase):
             show_statistics_panel=False, tracker_profile="bytetrack_sensitive",
         ), {"向上", "向下"})
 
+    def test_roi_horizontal_with_diagnostics(self):
+        self.check_pipeline(CountingConfig(
+            roi_enabled=True, roi_x_range=(.10, .98), roi_y_range=(.05, .95),
+            diagnostics=True, show_detection_boxes=True,
+            show_statistics_panel=False,
+        ), {"向上", "向下"})
+
+    def test_roi_custom_without_diagnostics(self):
+        self.check_pipeline(CountingConfig(
+            roi_enabled=True, roi_x_range=(.10, .98), roi_y_range=(.05, .95),
+            line_mode="custom", custom_lines=(
+                ((.15, .60), (.44, .65)), ((.58, .65), (.96, .60)),
+            ),
+        ), {"正向", "反向"})
+
     def check_pipeline(self, config, expected_directions):
         # 假视频与假跟踪结果，仅验证数据流程，不代表模型检测准确率。
         with tempfile.TemporaryDirectory() as tmp:
@@ -107,7 +122,11 @@ class MockedPipelineTest(unittest.TestCase):
 
                 def read(self):
                     self.index += 1
-                    return (True, np.zeros((100, 200, 3), np.uint8)) if self.index <= 4 else (False, None)
+                    frame = np.zeros((100, 200, 3), np.uint8)
+                    # X/Y 渐变用于验证真实裁剪原点，不只验证数组尺寸。
+                    frame[:, :, 0] = np.arange(200)
+                    frame[:, :, 1] = np.arange(100)[:, None]
+                    return (True, frame) if self.index <= 4 else (False, None)
 
                 def release(self):
                     pass
@@ -121,6 +140,8 @@ class MockedPipelineTest(unittest.TestCase):
                     return True
 
                 def write(self, frame):
+                    assert frame.shape == (100, 200, 3)
+                    assert tuple(frame[0, 0, :2]) == (0, 0)
                     self.writes += 1
 
                 def release(self):
@@ -147,10 +168,24 @@ class MockedPipelineTest(unittest.TestCase):
                 def track(self, *args, **kwargs):
                     xyxy, cls = records[self.index]
                     self.index += 1
+                    assert kwargs["persist"] is True
+                    if config.roi_enabled:
+                        assert args[0].shape == (90, 176, 3)
+                        assert tuple(args[0][0, 0, :2]) == (20, 5)
+                        assert args[0].flags.c_contiguous
+                        dx, dy = 20, 5
+                    else:
+                        assert args[0].shape == (100, 200, 3)
+                        dx, dy = 0, 0
+                    # 模型输出相对实际推理输入原点，模拟 Ultralytics 的 xyxy。
+                    def local(box):
+                        x1, y1, x2, y2 = box
+                        return [x1-dx, y1-dy, x2-dx, y2-dy]
+                    xyxy = [local(box) for box in xyxy]
                     names = {2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
                     raw = types.SimpleNamespace(
                         boxes=types.SimpleNamespace(
-                            xyxy=Tensor(xyxy + [[10, 10, 15, 15]]),
+                            xyxy=Tensor(xyxy + [local([25, 10, 30, 15])]),
                             id=None, cls=Tensor(cls + [3]), conf=Tensor([.8, .9, .16]),
                         ), names=names,
                     )
@@ -166,11 +201,12 @@ class MockedPipelineTest(unittest.TestCase):
                         boxes=boxes, names={2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
                     )]
 
+            rectangles, circles = [], []
             cv = types.SimpleNamespace(
                 VideoCapture=FakeCap, VideoWriter=FakeWriter,
                 VideoWriter_fourcc=lambda *args: 0, CAP_PROP_FPS=1, CAP_PROP_FRAME_COUNT=2,
-                FONT_HERSHEY_SIMPLEX=0, rectangle=lambda *args: None,
-                putText=lambda *args: None, circle=lambda *args: None, line=lambda *args: None,
+                FONT_HERSHEY_SIMPLEX=0, rectangle=lambda *args: rectangles.append(args[1:]),
+                putText=lambda *args: None, circle=lambda *args: circles.append(args[1:]), line=lambda *args: None,
             )
             torch = types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: False))
             with patch.dict(sys.modules, {
@@ -191,6 +227,21 @@ class MockedPipelineTest(unittest.TestCase):
                 self.assertEqual(df.loc[df.track_id == 2, "crossing_class"].iloc[0], "bus")
                 self.assertEqual(set(df.direction), expected_directions)
                 self.assertEqual(metadata["config"]["line_mode"], config.line_mode)
+                region = metadata["detection_region"]
+                self.assertEqual(region["source_width"], 200)
+                self.assertEqual(region["source_height"], 100)
+                self.assertEqual(region["box_coordinate_space"], "source_frame_pixels")
+                self.assertIn(((50, 20), (70, 50), (0, 255, 0), 2), rectangles)
+                self.assertEqual(circles[0][0], (60, 50))
+                if config.roi_enabled:
+                    self.assertEqual(region["mode"], "roi_crop")
+                    self.assertEqual(region["roi_xyxy"], [20, 5, 196, 95])
+                    self.assertEqual((region["inference_width"], region["inference_height"]), (176, 90))
+                    self.assertIn(((20, 5), (195, 94), (255, 255, 0), 2), rectangles)
+                else:
+                    self.assertEqual(region["mode"], "full_frame")
+                    self.assertIsNone(region["roi_xyxy"])
+                    self.assertEqual((region["inference_width"], region["inference_height"]), (200, 100))
                 if config.diagnostics:
                     self.assertEqual(metadata["diagnostics_summary"]["detection_boxes"], 12)
                     self.assertEqual(metadata["diagnostics_summary"]["tracked_boxes"], 8)
@@ -203,8 +254,16 @@ class MockedPipelineTest(unittest.TestCase):
                     tracks = pd.read_csv(out / "track_summary.csv")
                     self.assertEqual(tracks.observed_frames.tolist(), [4, 4])
                     self.assertEqual(tracks.counted.tolist(), [1, 1])
-                    self.assertEqual(len(pd.read_csv(out / "tracked_boxes.csv")), 8)
-                    self.assertIn("track_buffer: 60", (out / "tracker_config.yaml").read_text())
+                    tracked = pd.read_csv(out / "tracked_boxes.csv")
+                    self.assertEqual(len(tracked), 8)
+                    coords = ["x1", "y1", "x2", "y2", "anchor_x", "anchor_y"]
+                    self.assertEqual(tracked.iloc[0][coords].tolist(), [50, 20, 70, 50, 60, 50])
+                    self.assertEqual(detections.iloc[0][coords].tolist(), [50, 20, 70, 50, 60, 50])
+                    self.assertEqual(detections.iloc[2][coords].tolist(), [25, 10, 30, 15, 27.5, 15])
+                    self.assertEqual(tracks.loc[tracks.track_id == 2, "first_anchor_y"].iloc[0], 50)
+                    self.assertIn(((25, 10), (30, 15), (0, 165, 255), 1), rectangles)
+                    if config.tracker_profile == "bytetrack_sensitive":
+                        self.assertIn("track_buffer: 60", (out / "tracker_config.yaml").read_text())
                 else:
                     self.assertFalse((out / "detections.csv").exists())
 

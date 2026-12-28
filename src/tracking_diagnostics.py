@@ -4,6 +4,8 @@ from collections import Counter
 from contextlib import ExitStack
 from pathlib import Path
 
+from roi_geometry import offset_boxes
+
 TRACKER_PROFILES = {
     "bytetrack_default": "bytetrack.yaml",
     "bytetrack_sensitive": "bytetrack_sensitive.yaml",
@@ -109,10 +111,11 @@ class DiagnosticsRecorder:
             raise RuntimeError("诊断回调已晚于跟踪回调，请关闭诊断或检查 Ultralytics 版本")
         self.pending = extract_boxes(result)
 
-    def record(self, tracked, frame, fps):
+    def record(self, tracked, frame, fps, detection_offset=(0, 0)):
+        """tracked 已是原帧坐标，仅平移跟踪前回调捕获的检测框。"""
         if self.pending is None:
             raise RuntimeError("未获得跟踪前的检测快照，请检查 Ultralytics 回调兼容性")
-        detections, self.pending = self.pending, None
+        detections, self.pending = offset_boxes(self.pending, detection_offset), None
         for box in detections:
             self.detect_writer.writerow(row_for(box, frame, fps))
         for box in tracked:

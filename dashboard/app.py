@@ -19,7 +19,7 @@ import streamlit as st
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
-from traffic_pipeline import CountingConfig, analyze_video, draw_counting_lines
+from traffic_pipeline import CountingConfig, analyze_video, draw_counting_lines, draw_roi_boundary
 
 RUN_ROOT = ROOT / "outputs" / "web_runs"
 MANUAL_PREVIEW_ROOT = ROOT / "outputs" / "manual_preview"
@@ -494,6 +494,16 @@ def upload_analysis(interval):
     c1, c2 = st.columns(2)
     confidence = c1.slider("检测置信度", 0.10, 0.90, 0.25, 0.05)
     image_size = c2.selectbox("模型输入尺寸", [416, 640, 960, 1280], index=1)
+    region = st.radio("检测区域", ["全画面检测", "ROI 局部裁剪检测"], horizontal=True)
+    roi_enabled = region == "ROI 局部裁剪检测"
+    options["roi_enabled"] = roi_enabled
+    if roi_enabled:
+        c1, c2 = st.columns(2)
+        roi_x = c1.slider("ROI 横向范围（画面宽度 %）", 0, 100, (10, 98))
+        roi_y = c2.slider("ROI 纵向范围（画面高度 %）", 0, 100, (25, 98))
+        options.update(roi_x_range=tuple(x/100 for x in roi_x),
+                       roi_y_range=tuple(y/100 for y in roi_y))
+        st.caption("青色矩形是实际送入模型的区域，区域外不检测。请完整包含所有黄色计数线，并在车辆驶入、驶出方向留足跟踪空间。计数线仍按原画面百分比设置。")
     mode = st.radio("计数线模式", ["水平计数线", "任意角度计数线"], horizontal=True)
     if mode == "水平计数线":
         line_y = st.slider("检测线垂直位置（画面高度 %）", 5, 95, 62)
@@ -535,15 +545,23 @@ def upload_analysis(interval):
         with st.expander("检查检测线预览", expanded=True):
             try:
                 frame = preview_upload(uploaded) if uploaded is not None else first_frame(local_path)
+                height, width = frame.shape[:2]
+                roi = config.pixel_roi(width, height)
+                if roi is not None:
+                    draw_roi_boundary(frame, roi)
+                    st.caption(f"原始帧：{width} × {height}；ROI 裁剪：{roi.width} × {roi.height} 像素（模型预处理前）。")
                 frame = draw_counting_lines(frame, config)
                 st.image(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), width="stretch",
-                         caption="黄色线为实际计数范围。请根据视频车道位置调整参数。")
+                         caption=("黄色线：计数范围；青色框：ROI 检测区域。"
+                                  if roi_enabled else "黄色线为实际计数范围。请根据视频车道位置调整参数。"))
             except (OSError, ValueError, cv2.error) as exc:
                 st.error(f"预览读取失败：{exc}")
                 valid = False
 
     if ready and valid:
         show_manual_preview(uploaded, local_path, config)
+        if roi_enabled:
+            st.caption("人工计数视频仍保留完整画面与原计数线，不受 ROI 设置影响。")
 
     st.caption("默认线位置仅为示例，请在预览中核对。建议使用固定摄像机；任意角度线仅统计选定道路断面的过线车辆，不代表整个交叉口流量。")
     if model is None:
@@ -612,6 +630,12 @@ def upload_analysis(interval):
                        f"模型：{info.get('model', '未知')} · 跟踪：{info.get('tracker_profile', info.get('tracker', '未知'))} · "
                        f"处理用时：{info['processing_seconds']:.2f} 秒 · "
                        f"处理速度：{info['processing_fps']:.2f} 帧/秒（不含模型加载与转码）")
+            region_info = info.get("detection_region")
+            if region_info and region_info.get("mode") == "roi_crop":
+                st.caption(f"检测区域：ROI 局部裁剪 · 原始帧 {region_info['source_width']} × {region_info['source_height']} · "
+                           f"裁剪 {region_info['inference_width']} × {region_info['inference_height']} 像素")
+            else:
+                st.caption("检测区域：全画面")
             with st.expander("查看本次运行参数"):
                 st.json(info)
                 st.download_button("下载实验参数 JSON", (job / "run_metadata.json").read_bytes(),
@@ -626,7 +650,7 @@ def upload_analysis(interval):
 def main():
     st.set_page_config(page_title="智慧交通流量分析", page_icon="🚗", layout="wide")
     st.title("智慧交通流量分析平台")
-    st.caption("V2.2 · 可选 YOLO26 模型和跟踪策略 · 任意角度计数 · 检测与跟踪诊断")
+    st.caption("V2.3 · ROI 局部裁剪检测 · 任意角度计数 · 可选 YOLO26 模型与跟踪策略 · 检测诊断")
     with st.sidebar:
         st.header("分析配置")
         mode = st.radio("功能", ["上传与自动分析", "历史实验对比"])
