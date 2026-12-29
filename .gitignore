@@ -23,3 +23,16 @@ outputs/
 
 # 本地备份文件
 *_backup.py
+
+# Local data and release helpers
+/data/
+/runs/
+/models/
+*.pth
+*.engine
+*.zip
+.env.*
+.streamlit/secrets.toml
+/check_release.py
+/publish_v24.py
+/升级说明.md
