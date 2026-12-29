@@ -169,8 +169,13 @@ def create_line_overlay(source, config, overlay_path):
 def make_manual_preview(source, target, config, ffmpeg_exe=None):
     """纯视频转码，只画两条线，不运行YOLO或跟踪器。"""
     if ffmpeg_exe is None:
-        import imageio_ffmpeg
-        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+        try:
+            import imageio_ffmpeg
+            ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+        except ImportError:
+            ffmpeg_exe = shutil.which("ffmpeg")
+            if not ffmpeg_exe:
+                raise ImportError("缺少 FFmpeg，请运行 python -m pip install imageio-ffmpeg")
 
     config.validate()
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -367,7 +372,12 @@ def show_result(folder, interval, historical=False):
         st.subheader("车型分布")
         chart = pd.DataFrame({"车辆数": types.to_numpy()}, index=[TYPES[x] for x in types.index])
         count_chart(chart.rename_axis("车型").reset_index(), "车型", "车辆数")
-        st.dataframe(chart, width="stretch")
+        import count_evaluation as ev
+        dirs = ("正向","反向") if custom else ("向下","向上")
+        groups = df.groupby(["direction","class_name"]).size()
+        counts = {ev.cell(d, v): int(groups.get((d, code), 0))
+                  for d in dirs for code, v in ev.CLASSES.items()}
+        st.dataframe(pd.DataFrame(ev.matrix(dirs, counts)), hide_index=True, width="stretch")
 
     st.subheader(f"分时段交通流量 · 每 {interval} 秒")
     count_chart(flow, "区间起点（秒）", "过线车辆数")
@@ -647,18 +657,250 @@ def upload_analysis(interval):
         show_result(job, interval, historical=False)
 
 
+def review_geometry(info):
+    """只恢复原画面计数线，避免旧任务的模型或跟踪参数影响预览。"""
+    cfg = info["config"]
+    if cfg.get("line_mode", "horizontal") == "custom":
+        result = CountingConfig(line_mode="custom", custom_lines=cfg["custom_lines"])
+    else:
+        result = CountingConfig(line_y_ratio=cfg["line_y_ratio"],
+                                left_x_range=tuple(cfg["left_x_range"]),
+                                right_x_range=tuple(cfg["right_x_range"]))
+    result.validate()
+    return result
+
+
+def review_source(job, info):
+    # 仅选择任务自身的 input.*，不把检测结果当成原片。
+    name = info.get("input_name", "")
+    if name and Path(name).name == name and Path(name).suffix.lower() in VIDEO_SUFFIXES:
+        candidate = job / name
+        if candidate.stem == "input" and candidate.is_file() and candidate.stat().st_size:
+            return candidate
+    choices = [p for p in job.glob("input.*") if p.suffix.lower() in VIDEO_SUFFIXES
+               and p.is_file() and p.stat().st_size]
+    return choices[0] if len(choices) == 1 else None
+
+
+def verify_review_source(source, info):
+    fps, frames, _ = video_info(source)
+    if frames != int(info["processed_frames"]):
+        raise ValueError(f"所选视频有 {frames} 帧，原任务为 {info['processed_frames']} 帧，请核对原片。")
+    if info.get("source_fps") and not math.isclose(fps, float(info["source_fps"]), abs_tol=.02):
+        raise ValueError("视频帧率与原任务不一致，请选择对应的原片。")
+    region = info.get("detection_region") or {}
+    if region.get("source_width") and region.get("source_height"):
+        if first_frame(source).shape[:2] != (region["source_height"], region["source_width"]):
+            raise ValueError("画面尺寸与原任务不一致。")
+
+
+def prepare_review(source, info):
+    cfg = review_geometry(info)
+    verify_review_source(source, info)
+    target = manual_preview_target(None, source, cfg)
+    if not target.is_file() or not target.stat().st_size:
+        make_manual_preview(source, target, cfg)
+    return target
+
+
+def review_video(job, info, prefix):
+    source = review_source(job, info)
+    errors = (ValueError, OSError, ImportError, subprocess.CalledProcessError,
+              cv2.error, KeyError, TypeError)
+    if source is not None:
+        try:
+            with st.spinner("正在准备带线原片…"):
+                target = prepare_review(source, info)
+            st.video(str(target))
+            return True
+        except errors as exc:
+            st.warning(f"原片预览未成功。{exc}")
+    else:
+        st.warning("任务目录缺少原片。请选择同一段原始视频，避免使用带检测框的结果视频。")
+    replacement = st.file_uploader("补选原片（仅用于本次预览）",
+                                   type=["mp4","mov","avi","mkv"], key=prefix+"original")
+    if replacement is None:
+        return False
+    try:
+        suffix = Path(replacement.name).suffix.lower()
+        if suffix not in VIDEO_SUFFIXES:
+            raise ValueError("请选择支持的视频格式")
+        with tempfile.TemporaryDirectory() as tmp, st.spinner("正在核对原片并绘制计数线…"):
+            local = Path(tmp) / ("source" + suffix)
+            local.write_bytes(replacement.getbuffer())
+            target = prepare_review(local, info)
+        st.video(str(target))
+        st.caption("请核实场景和时间段，帧数与帧率相同的文件也可能是不同视频。")
+        return True
+    except errors as exc:
+        st.error(f"无法使用这段视频。{exc}")
+        return False
+
+
+def review_form(run, prev, prefix):
+    import count_evaluation as ev
+    detailed = set(prev) == set(ev.cells(run))
+    if detailed:
+        mode = "分方向车型"
+    else:
+        mode = st.radio("统计方式", ["分方向车型", "汇总录入"],
+                        index=1 if prev else 0, horizontal=True, key=prefix+"mode")
+    if prev and not detailed and mode == "分方向车型":
+        st.info("旧记录只保存了汇总，请按原片重新拆分。保存后将更新旧记录。")
+        st.write(prev)
+    with st.form("review_" + prefix + mode, enter_to_submit=False):
+        manual = {}
+        if mode == "分方向车型":
+            for name in ev.CLASSES.values():
+                for col, direction in zip(st.columns(2), run["directions"]):
+                    key = ev.cell(direction, name)
+                    manual[key] = col.number_input(key, min_value=0, value=prev.get(key, 0),
+                                                    step=1, key=prefix+key)
+            st.caption("无车填 0。保存时自动汇总，切换任务或方式前请先保存。")
+            if prev and not detailed:
+                confirm = st.checkbox("确认已核对分项并更新旧汇总", key=prefix+"confirm")
+            else:
+                confirm = True
+        else:
+            confirm = True
+            for col, name in zip(st.columns(2), run["directions"]):
+                manual[name] = col.number_input(name, min_value=0, value=prev.get(name,0),
+                                                step=1, key=prefix+name)
+            st.caption("车型选填。若填写，请填齐四项，无车填 0。")
+            names = list(ev.CLASSES.values())
+            for start in (0,2):
+                for col,name in zip(st.columns(2),names[start:start+2]):
+                    manual[name] = col.number_input(name, min_value=0, value=prev.get(name),
+                                                    step=1, key=prefix+name)
+        submit = st.form_submit_button("保存并查看误差", type="primary")
+    if submit and not confirm:
+        st.warning("请先确认分项已核对，旧记录未改动。")
+    elif submit:
+        if mode == "分方向车型" and None in manual.values():
+            st.warning("请填齐八项，无车填 0。")
+            return None
+        return {k:v for k,v in manual.items() if v is not None}
+    return None
+
+
+def evaluation_page():
+    import count_evaluation as ev
+    st.subheader("人工计数评估")
+    jobs = sorted((p.parent for p in RUN_ROOT.glob("*/run_metadata.json")
+                   if (p.parent / "crossing_events.csv").is_file()), reverse=True)
+    if not jobs:
+        st.info("先在「上传与自动分析」完成一次分析，已有 web_runs 任务也可直接使用。")
+        return
+    labels, saved, errors = {}, {}, []
+    for folder in jobs:
+        try:
+            info = json.loads((folder / "run_metadata.json").read_text(encoding="utf-8-sig"))
+            labels[folder] = f"{info.get('original_name', '视频')} · {folder.name}"
+            if (folder / ev.ANNOTATION).exists():
+                item = ev.load_run(folder)
+                saved[folder] = ev.summary(item, ev.read_saved(item))
+        except (ValueError, KeyError, OSError, TypeError, AttributeError) as exc:
+            errors.append(f"{folder.name} · {exc}")
+    if errors:
+        with st.expander("需核对的历史任务"):
+            for err in errors:
+                st.warning(err)
+    job = st.selectbox("选择已完成的任务",jobs,format_func=lambda p: labels.get(p,p.name))
+    try:
+        run = ev.load_run(job)
+        prev = ev.read_saved(run) or {}
+    except (ValueError, KeyError, OSError, TypeError, AttributeError) as exc:
+        st.error(f"无法评估此任务，请检查原始文件。{exc}")
+    else:
+        d = run["details"]
+        st.write(f"计数线（原画面百分比）  {d['计数线 (%)']}")
+        st.caption(f"{d['区域']} · {d['模型']} · 输入尺寸 {d['尺寸']} · 置信度 {d['置信度']} · {d['跟踪策略']}")
+        prefix = job.name + run["fingerprint"]
+        info = json.loads((job / "run_metadata.json").read_text(encoding="utf-8-sig"))
+        left, right = st.columns([1.85,1])
+        with left:
+            ready = review_video(job,info,prefix)
+            if ready:
+                st.caption("仅显示原画面与黄色计数线。以车框底边中心为准，每车只计一次。可暂停或拖动进度条。")
+        with right:
+            if run["directions"] == ("正向","反向"):
+                st.caption("面向 A → B，车辆从左侧穿到右侧计正向，反之计反向。")
+            manual = review_form(run,prev,prefix) if ready else None
+            if not ready:
+                st.info("原片就绪后可以录入。已保存的记录仍可查看。")
+        submitted = False
+        if manual is not None:
+            try:
+                ev.save(run,manual)
+                saved[job] = ev.summary(run,manual)
+                prev = manual
+                submitted = True
+                st.success("人工计数已保存。")
+            except (ValueError,OSError) as exc:
+                st.error(str(exc))
+        if prev and (submitted or st.button("查看已保存的误差",key=prefix+"reveal")):
+            a, b = st.columns(2)
+            a.markdown("**人工统计**")
+            if set(prev) == set(ev.cells(run)):
+                a.dataframe(pd.DataFrame(ev.matrix(run["directions"],prev)),hide_index=True,width="stretch")
+            else:
+                a.caption("仅有汇总，无法确定各方向的车型分布。")
+            b.markdown("**系统统计**")
+            b.dataframe(pd.DataFrame(ev.matrix(run["directions"],run["counts"])),hide_index=True,width="stretch")
+            st.caption("差值为系统减人工。人工为 0 时，相对误差显示为 —。")
+            table = pd.DataFrame(ev.compare(run,prev))
+            table["相对误差 (%)"] = table["相对误差 (%)"].map(
+                lambda x: "—" if pd.isna(x) else f"{x:.2f}")
+            st.dataframe(table,hide_index=True,width="stretch")
+    st.divider()
+    if not st.checkbox("查看已保存的实验对比与 CSV",key="compare_"+job.name):
+        return
+    st.subheader("已保存的实验对比")
+    if not saved:
+        st.caption("保存第一条人工记录后即可对比和下载。")
+        return
+    options = sorted(saved,reverse=True)
+    chosen = st.multiselect("选择要对比的任务",options,default=options,format_func=labels.get)
+    if not chosen:
+        return
+    rows = [saved[p] for p in chosen]
+    avg = ev.video_mae(rows)
+    if avg is None:
+        st.info("存在同名视频，可对比各组参数。计算多视频 MAE 时请每个视频只选一次。")
+    else:
+        st.metric(f"总数平均绝对误差（{len(rows)} 个视频）",f"{avg:.2f} 辆")
+    columns = ["视频","总数 · 人工","总数 · 系统","总数 · 绝对误差","总数 · 相对误差 (%)","处理 FPS","区域","模型","尺寸","置信度","跟踪策略","计数线 (%)","任务"]
+    st.dataframe(pd.DataFrame(rows)[columns],hide_index=True,width="stretch")
+    with st.expander("分方向车型误差"):
+        breakdown = []
+        for row in rows:
+            for direction in ("向下","向上","正向","反向"):
+                for vehicle in ev.CLASSES.values():
+                    key = ev.cell(direction,vehicle)
+                    if key+" · 系统" in row:
+                        breakdown.append({"视频":row["视频"],"任务":row["任务"],"方向":direction,
+                                          "车型":vehicle, **{k:row.get(key+" · "+k)
+                                          for k in ("人工","系统","差值","绝对误差","相对误差 (%)")}})
+        st.caption("未核对的分项留空，人工为零时不计算相对误差。")
+        st.dataframe(pd.DataFrame(breakdown),hide_index=True,width="stretch")
+    st.download_button("下载对比 CSV（含方向与车型交叉统计）",ev.export_csv(rows),
+                       file_name="traffic_evaluation.csv",mime="text/csv")
+
+
 def main():
     st.set_page_config(page_title="智慧交通流量分析", page_icon="🚗", layout="wide")
     st.title("智慧交通流量分析平台")
-    st.caption("V2.3 · ROI 局部裁剪检测 · 任意角度计数 · 可选 YOLO26 模型与跟踪策略 · 检测诊断")
+    st.caption("V2.4 · 带线视频人工评估 · ROI 局部裁剪检测 · 任意角度计数 · 可选 YOLO26 模型与跟踪策略 · 检测诊断")
     with st.sidebar:
         st.header("分析配置")
-        mode = st.radio("功能", ["上传与自动分析", "历史实验对比"])
+        mode = st.radio("功能", ["上传与自动分析", "人工计数评估", "历史实验对比"])
         interval = st.selectbox("流量统计间隔（秒）", [5, 10, 15, 30], index=1)
         if mode == "历史实验对比":
             version = st.selectbox("选择实验版本", list(VERSIONS))
     if mode == "上传与自动分析":
         upload_analysis(interval)
+    elif mode == "人工计数评估":
+        evaluation_page()
     else:
         show_result(VERSIONS[version], interval, historical=True)
 
